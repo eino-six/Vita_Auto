@@ -240,8 +240,12 @@ int runDirectSession()
     // 100-200 ms stalls; music and navigation prompts are not latency sensitive.
     const uint32_t mediaBufferMs = transport.wireless() ? 400 : 80;
     const uint32_t promptBufferMs = transport.wireless() ? 250 : 80;
-    audio::Output mediaAudioOutput(48000, 2, mediaBufferMs);
-    audio::Output promptAudioOutput(16000, 1, promptBufferMs);
+    // Media keeps the BGM port; guidance/system audio uses the voice port
+    // because only one BGM port exists per process.
+    audio::Output mediaAudioOutput(
+        48000, 2, mediaBufferMs, audio::PortProfile::Background);
+    audio::Output promptAudioOutput(
+        16000, 1, promptBufferMs, audio::PortProfile::Voice);
 
     session.setMediaMaxUnacked(transport.mediaMaxUnacked());
     session.setMediaHandler(

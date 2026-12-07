@@ -11,15 +11,28 @@
 
 namespace audio {
 
+// A Vita process owns exactly one BGM port, so two independent streams need
+// different output profiles. Media keeps the BGM profile that already works;
+// short guidance prompts use the voice profile. Both accept 16 kHz and 48 kHz.
+enum class PortProfile {
+    Background,
+    Voice,
+};
+
 class Output {
 public:
     // bufferMs is the jitter buffer: playback starts once that much audio is
     // queued and restarts after an underrun, so a network stall shorter than
     // bufferMs is inaudible. The queue holds twice that before dropping.
-    Output(uint32_t sampleRate, uint8_t channels, uint32_t bufferMs)
+    Output(
+        uint32_t sampleRate,
+        uint8_t channels,
+        uint32_t bufferMs,
+        PortProfile profile = PortProfile::Background)
         : sampleRate_(sampleRate),
           channels_(channels),
           bufferMs_(bufferMs),
+          profile_(profile),
           queue_(static_cast<size_t>(sampleRate) * channels * bufferMs * 2u / 1000u) {}
     ~Output();
 
@@ -53,6 +66,7 @@ private:
     const uint32_t sampleRate_;
     const uint8_t channels_;
     const uint32_t bufferMs_;
+    const PortProfile profile_;
     std::vector<int16_t> queue_;
     bool buffering_ = true;
     uint32_t underruns_ = 0;

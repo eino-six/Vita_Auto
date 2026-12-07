@@ -37,8 +37,14 @@ bool Output::ensurePort()
     if (port_ >= 0)
         return true;
 
+    // FW 3.60 has one BGM port per process. A second BGM open fails with
+    // 0x80260005, so the prompt stream uses the separate voice profile.
+    const SceAudioOutPortType type = profile_ == PortProfile::Voice
+        ? SCE_AUDIO_OUT_PORT_TYPE_VOICE
+        : SCE_AUDIO_OUT_PORT_TYPE_BGM;
+
     port_ = sceAudioOutOpenPort(
-        SCE_AUDIO_OUT_PORT_TYPE_BGM,
+        type,
         static_cast<int>(AUDIO_GRAIN),
         static_cast<int>(sampleRate_),
         channels_ == 2 ? SCE_AUDIO_OUT_MODE_STEREO : SCE_AUDIO_OUT_MODE_MONO
