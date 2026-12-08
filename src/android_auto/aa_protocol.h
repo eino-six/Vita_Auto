@@ -8,11 +8,9 @@
 #include "android_auto/aa_errors.h"
 
 namespace android_auto {
-// Open Auto Stuff 
 constexpr uint8_t CONTROL_CHANNEL = 0;
 constexpr uint8_t PLAINTEXT_CONTROL_FLAGS = 0x03;
 constexpr uint8_t ENCRYPTED = 0x08;
-// Android Auto 1.7 as it is the lastest and easist by the looks
 constexpr uint16_t VERSION_REQUEST = 1;
 constexpr uint16_t VERSION_RESPONSE = 2;
 constexpr uint16_t VERSION_STATUS_MATCH = 0;
@@ -40,8 +38,6 @@ std::vector<uint8_t> encodeFrame(
     const std::vector<uint8_t>& payload
 );
 
-uint16_t readBe16(const uint8_t* data);
-uint32_t readBe32(const uint8_t* data);
 void writeBe16(std::vector<uint8_t>& out, uint16_t value);
 
 class FrameParser {
@@ -81,7 +77,7 @@ private:
     size_t failureBufferedSize_ = 0;
     std::array<uint8_t, 16> failureHead_{};
 
-    void fail(FrameParseError errorCode);
+    void fail(FrameParseError errorCode, size_t offset);
 };
 
 }

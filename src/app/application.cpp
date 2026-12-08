@@ -6,6 +6,7 @@
 #include "app/settings.h"
 #include "app/usb_shell_lock.h"
 #include "inputs/vita_input.h"
+#include "transport/wireless_status.h"
 #include "transport/usb_transport.h"
 #include "video/screensaver.h"
 #include "video/video_pipeline.h"
@@ -14,6 +15,9 @@
 #include "logger/vita_log.h"
 
 #include <psp2/ctrl.h>
+#include <psp2/power.h>
+#include <cstring>
+#include <cstdio>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/threadmgr.h>
 
@@ -42,7 +46,7 @@ int run()
             active.connection = ConnectionMode::Wireless;
         return active;
     };
-    
+
     bool modeSwitchPending = false;
     AppError lastError = AppError::None;
     AppError cleanupError = AppError::None;
@@ -51,6 +55,7 @@ int run()
     uint64_t nextUiPollUs = 0;
     uint64_t nextScreenUs = 0;
     uint64_t nextPowerTickUs = 0;
+    int loggedPower = -1;
 
     auto releaseHome = [&]() {
         if (!shellLock.releaseHome()) {
@@ -65,11 +70,13 @@ int run()
         vitaLogInfo("cleanup: joining input and IO threads");
         inputs::stopWorker();
         direct_session::join();
+        vitaLog("app: session closed; stopping video");
         inputs::stop();
         vitaLogInfo("cleanup: stopping video decoder");
         video::pipeline::stop();
         vitaLogInfo("cleanup: stopping display");
         const bool displayStopped = video::presenter::shutdown();
+        vitaLog("app: video stopped (display %s)", displayStopped ? "ok" : "failed");
         running = false;
         streaming = false;
         lastError = direct_session::lastError();
@@ -125,19 +132,52 @@ int run()
             finishAttempt();
     };
 
+    // The Vita is renamed while Bluetooth runs; keep its own name in the
+    // settings file until it is restored, so a crash cannot lose it.
+    const auto syncDeviceName = [&]() {
+        char original[64];
+        const wireless_status::NameState nameState =
+            wireless_status::nameState(original, sizeof(original));
+        if (nameState == wireless_status::NameState::Changed &&
+            std::strcmp(settings.wireless.recoverDeviceName, original) != 0) {
+            std::snprintf(settings.wireless.recoverDeviceName, sizeof(settings.wireless.recoverDeviceName),
+                          "%s", original);
+            settingsSaved = saveSettings(settings);
+        } else if (nameState == wireless_status::NameState::Restored &&
+                   settings.wireless.recoverDeviceName[0] != '\0') {
+            settings.wireless.recoverDeviceName[0] = '\0';
+            settingsSaved = saveSettings(settings);
+        }
+        uint32_t phone[2] = {};
+        if (wireless_status::phone(phone[0], phone[1]) &&
+            (phone[0] != settings.wireless.lastPhone[0] || phone[1] != settings.wireless.lastPhone[1])) {
+            settings.wireless.lastPhone[0] = phone[0];
+            settings.wireless.lastPhone[1] = phone[1];
+            settingsSaved = saveSettings(settings);
+        }
+    };
+
     vitaLogInfo("DIRECT USB runner start");
     beginAttempt();
     while (true) {
         if (running && direct_session::finished())
             finishAttempt();
-        if (exiting && !running)
+        if (exiting && !running) {
+            syncDeviceName();
             break;
+        }
 
         const uint64_t nowUs = sceKernelGetSystemTimeWide();
         if (running) {
             if (nowUs >= nextPowerTickUs) {
                 sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DEFAULT);
                 nextPowerTickUs = nowUs + 1000000;
+                const int power = (scePowerIsPowerOnline() ? 1 : 0) | (scePowerIsBatteryCharging() ? 2 : 0);
+                if (power != loggedPower) {
+                    vitaLog("power: external=%d charging=%d battery=%d%%", power & 1, power >> 1,
+                            scePowerGetBatteryLifePercent());
+                    loggedPower = power;
+                }
             }
             if (!inputWorker)
                 inputs::sample();
@@ -148,6 +188,7 @@ int run()
 
         if (nowUs >= nextUiPollUs) {
             nextUiPollUs = nowUs + UI_POLL_US;
+            syncDeviceName();
             SceCtrlData pad{};
             if (sceCtrlPeekBufferPositive(0, &pad, 1) > 0) {
                 const uint32_t pressed = pad.buttons & ~previousButtons;
@@ -160,6 +201,7 @@ int run()
                     if (running)
                         direct_session::requestStop();
                 } else if (disconnectCombo) {
+                    vitaLog("app: disconnect requested%s", running ? "" : " (not running)");
                     disconnectRequested = true;
                     retryPending = false;
                     if (running)
@@ -167,20 +209,24 @@ int run()
                     else if (restartAllowed)
                         releaseHome();
                     nextScreenUs = 0;
-                } else if (!running && restartAllowed && (pressed & SCE_CTRL_TRIANGLE)) {
+                } else if ((pressed & SCE_CTRL_TRIANGLE) && !streaming &&
+                           (running ? !modeSwitchPending && !disconnectRequested : restartAllowed)) {
                     settings.audioOnVita = !settings.audioOnVita;
                     settingsSaved = saveSettings(settings);
-                    retryPending = false;
-                    releaseHome();
+                    if (running) {
+                        modeSwitchPending = true;
+                        direct_session::requestStop();
+                    } else {
+                        retryPending = false;
+                        releaseHome();
+                    }
                     nextScreenUs = 0;
                 } else if (usbAvailable && (pressed & SCE_CTRL_SQUARE) && !streaming &&
                            !disconnectRequested &&
                            (running ? !modeSwitchPending : restartAllowed)) {
-                            
-                    settings.connection = settings.connection == ConnectionMode::Auto
-                        ? ConnectionMode::Usb
-                        : settings.connection == ConnectionMode::Usb
-                            ? ConnectionMode::Wireless : ConnectionMode::Auto;
+                    settings.connection = settings.connection == ConnectionMode::Auto ? ConnectionMode::Usb
+                        : settings.connection == ConnectionMode::Usb ? ConnectionMode::Wireless
+                                                                     : ConnectionMode::Auto;
                     settingsSaved = saveSettings(settings);
                     if (running) {
                         modeSwitchPending = true;
@@ -225,7 +271,8 @@ int run()
                 settings.audioOnVita,
                 settingsSaved,
                 activeSettings().connection,
-                usbAvailable
+                usbAvailable,
+                direct_session::carplayActive() && (running || disconnectRequested)
             );
             nextScreenUs = nowUs + SCREEN_REFRESH_US;
         }
@@ -234,7 +281,7 @@ int run()
 
     if (restartAllowed && !shellLock.release())
         restartAllowed = false;
-    vitaLogInfo("direct-usb: shutdown complete");
+    vitaLog("app: exiting");
     return restartAllowed ? 0 : 1;
 }
 

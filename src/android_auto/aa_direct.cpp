@@ -1,4 +1,5 @@
 #include "android_auto/aa_direct.h"
+#include "common/byte_order.h"
 
 #include <psp2/kernel/threadmgr.h>
 
@@ -46,10 +47,10 @@ bool tlsRecordsTile(const uint8_t* data, size_t length, uint64_t& firstSequence)
             return false;
         if (data[offset] != TLS_APPLICATION_DATA)
             return false;
-        if (readBe16(data + offset + 1) != TLS_VERSION_1_2)
+        if (common::readBe16(data + offset + 1) != TLS_VERSION_1_2)
             return false;
 
-        const size_t recordLength = readBe16(data + offset + 3);
+        const size_t recordLength = common::readBe16(data + offset + 3);
         if (recordLength < TLS_GCM_NONCE_SIZE + TLS_GCM_TAG_SIZE ||
             recordLength > TLS_MAX_CIPHERTEXT ||
             recordLength > length - offset - TLS_RECORD_HEADER_SIZE)
@@ -95,6 +96,7 @@ constexpr uint16_t INPUT_BINDING_RESPONSE = 0x8003;
 constexpr uint16_t SENSOR_START_REQUEST = 0x8001;
 constexpr uint16_t SENSOR_START_RESPONSE = 0x8002;
 constexpr uint16_t SENSOR_EVENT = 0x8003;
+constexpr uint32_t NIGHT_SENSOR = 10;
 
 } // namespace
 
@@ -117,10 +119,6 @@ void DirectSession::reset()
     std::memset(mediaSessions_, 0, sizeof(mediaSessions_));
     std::memset(mediaSessionActive_, 0, sizeof(mediaSessionActive_));
     decryptedFragments_ = {};
-    inboundTlsSequenceKnown_ = false;
-    inboundTlsLastSequence_ = 0;
-    inboundTlsRecordCount_ = 0;
-    inboundTlsSequenceAnomalies_ = 0;
     pendingTlsRxFirstCompletedAtUs_ = 0;
     pendingTlsRxLastCompletedAtUs_ = 0;
     tlsReadScratch_.clear();
@@ -168,6 +166,7 @@ bool DirectSession::start()
 {
     reset();
     state_ = DirectState::VersionNegotiating;
+    // Android Auto protocol 1.7, matching the kernel USB handshake.
     return sendPlainControl(VERSION_REQUEST, {0x00, 0x01, 0x00, 0x07});
 }
 
@@ -467,7 +466,7 @@ DirectSession::ResyncScanResult DirectSession::scanResync(
         if ((flags & ENCRYPTED) == 0 || (flags & FRAME_TYPE_MASK) != FRAME_BULK)
             continue;
 
-        const size_t bodyLength = readBe16(frame + 2);
+        const size_t bodyLength = common::readBe16(frame + 2);
         if (bodyLength < TLS_RECORD_HEADER_SIZE + TLS_GCM_NONCE_SIZE + TLS_GCM_TAG_SIZE)
             continue;
 
@@ -480,9 +479,9 @@ DirectSession::ResyncScanResult DirectSession::scanResync(
                 continue;
             }
             const uint8_t* const record = frame + HEADER_SIZE;
-            const size_t recordLength = readBe16(record + 3);
+            const size_t recordLength = common::readBe16(record + 3);
             if (record[0] != TLS_APPLICATION_DATA ||
-                readBe16(record + 1) != TLS_VERSION_1_2 ||
+                common::readBe16(record + 1) != TLS_VERSION_1_2 ||
                 recordLength < TLS_GCM_NONCE_SIZE + TLS_GCM_TAG_SIZE ||
                 recordLength > TLS_MAX_CIPHERTEXT ||
                 recordLength > bodyLength - TLS_RECORD_HEADER_SIZE ||
@@ -604,7 +603,7 @@ bool DirectSession::processFrame(const Frame& frame)
             state_ == DirectState::VersionNegotiating)
         {
             if (frame.payload.size() < 6 ||
-                readBe16(frame.payload.data() + 4) != VERSION_STATUS_MATCH)
+                common::readBe16(frame.payload.data() + 4) != VERSION_STATUS_MATCH)
             {
                 vitaLog("direct-usb: phone rejected AA version request");
                 return fail(DirectError::VersionNegotiationFailed);
@@ -639,8 +638,7 @@ bool DirectSession::processFrame(const Frame& frame)
                     tls_->cipherIsGcm() ? 1u : 0u
                 );
                 std::vector<uint8_t> auth;
-                writeVarintField(auth, 1, 0); // Field 1: auth status OK.
-                // AUTH Complete
+                writeVarintField(auth, 1, 0);
                 return sendPlainControl(AUTH_COMPLETE, auth);
             }
             return true;
@@ -722,16 +720,8 @@ bool DirectSession::processFrame(const Frame& frame)
     if (!tls_ || !tls_->feed(frame.payload.data(), frame.payload.size())) {
         fail(DirectError::TlsRecordFeedFailed, tls_ ? tls_->lastError() : 0);
         vitaLog(
-            "direct-usb: TLS feed error=0x%08x records=%u layout=%u seq=%08x%08x expected=%08x%08x match=%u hash=%08x cipher=%u",
+            "direct-usb: TLS feed error=0x%08x cipher=%u",
             lastTlsError_,
-            inspection.recordCount,
-            inspection.layoutValid ? 1 : 0,
-            static_cast<uint32_t>(inspection.firstSequence >> 32),
-            static_cast<uint32_t>(inspection.firstSequence),
-            static_cast<uint32_t>(expectedSequence >> 32),
-            static_cast<uint32_t>(expectedSequence),
-            sequenceMatches ? 1 : 0,
-            tlsPayloadHash(frame.payload),
             static_cast<uint32_t>(frame.payload.size())
         );
         return false;
@@ -808,21 +798,11 @@ bool DirectSession::processFrame(const Frame& frame)
         if (read < 0) {
             fail(DirectError::TlsReadFailed, tls_->lastError());
             vitaLog(
-                "direct-usb: TLS read error=0x%08x channel=%u flags=0x%02x cipher=%u records=%u layout=%u seq=%08x%08x expected=%08x%08x match=%u hash=%08x accepted=%u anomalies=%u",
+                "direct-usb: TLS read error=0x%08x channel=%u flags=0x%02x cipher=%u",
                 lastTlsError_,
                 frame.channel,
                 frame.flags,
-                static_cast<uint32_t>(frame.payload.size()),
-                inspection.recordCount,
-                inspection.layoutValid ? 1 : 0,
-                static_cast<uint32_t>(inspection.firstSequence >> 32),
-                static_cast<uint32_t>(inspection.firstSequence),
-                static_cast<uint32_t>(expectedSequence >> 32),
-                static_cast<uint32_t>(expectedSequence),
-                sequenceMatches ? 1 : 0,
-                tlsPayloadHash(frame.payload),
-                inboundTlsRecordCount_,
-                inboundTlsSequenceAnomalies_
+                static_cast<uint32_t>(frame.payload.size())
             );
             return false;
         }
@@ -833,14 +813,6 @@ bool DirectSession::processFrame(const Frame& frame)
             tlsReadScratch_.begin(),
             tlsReadScratch_.begin() + read
         );
-    }
-
-    if (!sequenceMatches)
-        ++inboundTlsSequenceAnomalies_;
-    if (inspection.layoutValid && inspection.hasSequence) {
-        inboundTlsSequenceKnown_ = true;
-        inboundTlsLastSequence_ = inspection.lastSequence;
-        inboundTlsRecordCount_ += inspection.recordCount;
     }
 
     if (tlsPlainScratch_.empty())
@@ -897,7 +869,7 @@ bool DirectSession::processDecryptedFrame(
         return true;
     }
 
-    // Match aasdks behavior for a stale/orphan fragments
+    // A continuation with no matching first fragment is dropped, as aasdk does.
     if (!fragment.active || fragment.messageBits != messageBits) {
         fragment = DecryptedFragment{};
         return true;
@@ -942,7 +914,7 @@ bool DirectSession::processDecryptedFrame(
 
 bool DirectSession::processDecryptedMessage(
     uint8_t channel,
-    uint8_t flags,
+    uint8_t /*flags*/,
     const uint8_t* data,
     size_t length,
     uint64_t rxFirstCompletedAtUs,
@@ -952,7 +924,7 @@ bool DirectSession::processDecryptedMessage(
         return fail(DirectError::MissingMessageId);
     }
 
-    const uint16_t messageId = readBe16(data);
+    const uint16_t messageId = common::readBe16(data);
     messageRxFirstCompletedAtUs_ = rxFirstCompletedAtUs;
     messageRxLastCompletedAtUs_ = rxLastCompletedAtUs;
     const uint8_t* const payloadData = data + 2;
@@ -1015,6 +987,10 @@ bool DirectSession::processDecryptedMessage(
         return true;
     }
 
+    if (channel == DIRECT_GUIDANCE_AUDIO_CHANNEL &&
+        (messageId == AV_START_INDICATION || messageId == AV_STOP_INDICATION))
+        guidanceActive_ = messageId == AV_START_INDICATION;
+
     if ((mediaSink || channel == DIRECT_MICROPHONE_CHANNEL) &&
         messageId == AV_START_INDICATION) {
         const uint32_t session = readFirstVarintField(
@@ -1033,19 +1009,26 @@ bool DirectSession::processDecryptedMessage(
     }
 
     if (mediaSink && messageId == AV_STOP_INDICATION) {
-        if (channel < 16)
+        if (channel < 16) {
             mediaSessionActive_[channel] = false;
+            mediaSessions_[channel] = readFirstVarintField(
+                payloadData,
+                payloadSize,
+                1,
+                0
+            );
+        }
         vitaLogInfo("direct-usb: media stop channel=%u", channel);
         return true;
     }
 
     if (messageId == VIDEO_FOCUS_REQUEST && channel == DIRECT_VIDEO_CHANNEL) {
-        vitaLogInfo(
-            "direct-usb: video focus request channel=%u mode=%u reason=%u",
-            channel,
-            readFirstVarintField(payloadData, payloadSize, 2, 0),
-            readFirstVarintField(payloadData, payloadSize, 3, 0)
-        );
+        // Mode 1 projected, 2 native (the user left Android Auto), 3 native transient,
+        // 4 projected without input focus; reason 1 phone screen off, 2 launch native,
+        // 3 last mode, 4 user selection.
+        vitaLog("direct-usb: phone asked for video focus mode=%u reason=%u",
+                readFirstVarintField(payloadData, payloadSize, 2, 0),
+                readFirstVarintField(payloadData, payloadSize, 3, 0));
         return sendEncrypted(
             channel,
             ENCRYPTED_SIGNAL_FLAGS,
@@ -1068,8 +1051,8 @@ bool DirectSession::processDecryptedMessage(
         const uint32_t sensorType = readFirstVarintField(
             payloadData,
             payloadSize,
-            1, // Field 1: requested sensor type.
-            0 // Missing sensor type means no matching event.
+            1,
+            0
         );
         if (!sendEncrypted(
                 channel,
@@ -1079,7 +1062,9 @@ bool DirectSession::processDecryptedMessage(
         {
             return false;
         }
-        const std::vector<uint8_t> event = sensorEvent(sensorType);
+        if (sensorType == NIGHT_SENSOR)
+            nightSensorStarted_ = true;
+        const std::vector<uint8_t> event = sensorEvent(sensorType, night_);
         if (!event.empty()) {
             return sendEncrypted(
                 channel,
@@ -1098,14 +1083,14 @@ bool DirectSession::processDecryptedMessage(
         const bool open = readFirstVarintField(
             payloadData,
             payloadSize,
-            1, // Field 1: microphone open flag.
-            0 // Missing open flag means closed.
+            1,
+            0
         ) != 0;
         uint32_t maxUnacked = readFirstVarintField(
             payloadData,
             payloadSize,
             4, // Field 4: phone-advertised max unacknowledged microphone frames.
-            1 // Default to one frame in flight when the phone omits the field.
+            1
         );
         if (maxUnacked == 0)
             maxUnacked = 1; // Zero would stall microphone transmission.
@@ -1115,8 +1100,8 @@ bool DirectSession::processDecryptedMessage(
         microphoneFramesInFlight_ = 0;
 
         FixedWriter<16> response;
-        if (!response.varintField(1, 0) || // Field 1: status OK.
-            !response.varintField(2, MICROPHONE_SESSION_ID)) // Field 2: microphone session id.
+        if (!response.varintField(1, 0) || // Status OK
+            !response.varintField(2, MICROPHONE_SESSION_ID))
         {
             return false;
         }
@@ -1138,8 +1123,8 @@ bool DirectSession::processDecryptedMessage(
 
         if (open && !wasOpen) {
             FixedWriter<16> start;
-            if (!start.varintField(1, MICROPHONE_SESSION_ID) || // Field 1: microphone session id.
-                !start.varintField(2, 0)) // Field 2: start status/flags.
+            if (!start.varintField(1, MICROPHONE_SESSION_ID) ||
+                !start.varintField(2, 0)) // Start status, 0 ok
             {
                 return false;
             }
@@ -1167,8 +1152,8 @@ bool DirectSession::processDecryptedMessage(
         uint32_t acknowledged = readFirstVarintField(
             payloadData,
             payloadSize,
-            2, // Field 2: acknowledged media frame count.
-            1 // Missing ack count means one acknowledged frame.
+            2,
+            1
         );
         if (acknowledged == 0)
             acknowledged = 1; // Treat invalid zero ack as one so the stream can recover.
@@ -1182,6 +1167,17 @@ bool DirectSession::processDecryptedMessage(
     }
 
     return !mediaSink || processMedia(channel, messageId, payloadData, payloadSize);
+}
+
+bool DirectSession::setNight(bool night)
+{
+    if (night == night_)
+        return true;
+    night_ = night;
+    vitaLog("direct-usb: %s mode", night ? "night" : "day");
+    if (!nightSensorStarted_)
+        return true;
+    return sendEncrypted(DIRECT_SENSOR_CHANNEL, ENCRYPTED_SIGNAL_FLAGS, SENSOR_EVENT, sensorEvent(NIGHT_SENSOR, night));
 }
 
 bool DirectSession::processControlMessage(
@@ -1227,7 +1223,7 @@ bool DirectSession::processControlMessage(
 
     if (messageId == NAV_FOCUS_REQUEST) {
         std::vector<uint8_t> out;
-        writeVarintField(out, 1, 2); // Field 1: navigation focus granted.
+        writeVarintField(out, 1, 2); // Focus granted
         return sendEncrypted(
             CONTROL_CHANNEL,
             ENCRYPTED_SIGNAL_FLAGS,

@@ -10,7 +10,6 @@
 #include <cstring>
  
 namespace {
-// Log Errors and stuff to see how far we are getting
 SceUID g_logFile = -1;
 
 void writeLogLine(const char* text, bool reset)
@@ -30,7 +29,7 @@ void writeLogLine(const char* text, bool reset)
     if (g_logFile < 0)
         return;
 
-    char output[300];
+    char output[514];
     const SceInt64 nowUs = sceKernelGetSystemTimeWide();
     const int prefixLength = std::snprintf(
         output,
@@ -64,7 +63,7 @@ void vitaLogReset(void)
 
 void vitaLog(const char* format, ...)
 {
-    char line[256];
+    char line[512];
     va_list args;
 
     va_start(args, format);

@@ -1,4 +1,38 @@
+// App heartbeat watchdog settings and state.
+#define APP_WATCH_TIMEOUT_US 2000000
+#define APP_WATCH_POLL_US    250000
+static volatile uint64_t g_appLastPingUs;
+static volatile int g_appWatchRunning;
+
 int _start(SceSize argc, const void *args) __attribute__((weak, alias("module_start")));
+
+static int usbSysEventHandler(int resume, int eventid, void *args, void *opt)
+{
+    (void)eventid;
+    (void)args;
+    (void)opt;
+    if (resume)
+        __sync_lock_test_and_set(&g_hostModeResumePending, 1);
+    return 0;
+}
+
+static void restoreHostModeAfterResume(void)
+{
+    int result;
+    if (!__sync_lock_test_and_set(&g_hostModeResumePending, 0))
+        return;
+    if (!sessionIsOpen() || ksceUsbServMacGet(USB_HOST_PORT) == USB_HOST_MODE)
+        return;
+
+    result = ksceUsbServMacSelect(USB_HOST_PORT, USB_HOST_MODE);
+    if (result < 0) {
+        setUsbFailure(VITA_AUTO_USB_FAILURE_RESUME_HOST_MODE, result, 0);
+        return;
+    }
+    g_hostModeChanged = 1;
+    enableUsbCharging();
+    vitaUsbLogInfo("[VitaAutoUSB] Host mode restored after resume\n");
+}
 
 int module_start(SceSize argc, const void *args)
 {
@@ -6,8 +40,7 @@ int module_start(SceSize argc, const void *args)
     (void)argc;
     (void)args;
 
-    /* Loading the plugin prepares storage. The app explicitly acquires the USB
-     host role with Start, so a failed session start never unloads callback code. */
+    // Loading only prepares storage; the app takes the USB host role with Start, so a failed start never unloads callback code.
     result = allocateBulkMemory();
     if (result < 0)
         return result;
@@ -20,6 +53,14 @@ int module_start(SceSize argc, const void *args)
     }
     resetSession();
     __sync_lock_test_and_set(&g_operationGate, USB_IO_CLOSED);
+    // Bluetooth stays untouched until Enable; a failure setting up its event flags must not stop USB loading.
+    if (btInit() < 0)
+        ksceDebugPrintf("[VitaAutoBT] Event flags not created\n");
+    if (ksceKernelRegisterSysEventHandler(
+            "vita_auto_usb", usbSysEventHandler, NULL) >= 0)
+        g_sysEventRegistered = 1;
+    else
+        ksceDebugPrintf("[VitaAutoUSB] Resume handler not registered\n");
     return SCE_KERNEL_START_SUCCESS;
 }
 
@@ -30,6 +71,11 @@ int module_stop(SceSize argc, const void *args)
     (void)args;
     if (!__sync_bool_compare_and_swap(&g_lifecycleBusy, 0, 1))
         return SCE_KERNEL_STOP_FAIL;
+    // Never unload while the app has Bluetooth enabled or the AP hooked.
+    if (g_sysEventRegistered || btIsActive() || apIsActive()) {
+        __sync_lock_release(&g_lifecycleBusy);
+        return SCE_KERNEL_STOP_FAIL;
+    }
 
     // Also exclude diagnostics and wake calls before deleting their resources.
     __sync_fetch_and_or(&g_operationGate, USB_ALL_CLOSED | USB_IO_CLOSED);
@@ -70,6 +116,7 @@ static int usbStart(void)
     g_driverRegisterResult = 0;
     g_hostModeResult = 0;
     g_accessoryActivateResult = 0;
+    g_usbChargeResult = 0x7fffffff;
     g_previousHostMode = ksceUsbServMacGet(USB_HOST_PORT);
     if (g_previousHostMode != USB_HOST_MODE &&
         g_previousHostMode != USB_DEVICE_MODE) {
@@ -89,6 +136,7 @@ static int usbStart(void)
     if (result < 0)
         goto failed;
     g_accessoryActivated = 1;
+    g_hostModeResumePending = 0;
     if (g_previousHostMode != USB_HOST_MODE) {
         g_hostModeResult = ksceUsbServMacSelect(USB_HOST_PORT, USB_HOST_MODE);
         result = g_hostModeResult;
@@ -96,6 +144,7 @@ static int usbStart(void)
             goto failed;
         g_hostModeChanged = 1;
     }
+    enableUsbCharging();
 
     result = 0;
     goto done;
@@ -123,11 +172,57 @@ static int usbStop(void)
     return result;
 }
 
+static int appUsesPlugin(void)
+{
+    return sessionIsOpen() || btIsActive();
+}
+
+static int appWatchMain(SceSize args, void *argp)
+{
+    uint64_t lastPollUs = ksceKernelGetSystemTimeWide();
+    (void)args;
+    (void)argp;
+    for (;;) {
+        uint64_t nowUs;
+        ksceKernelDelayThread(APP_WATCH_POLL_US);
+        nowUs = ksceKernelGetSystemTimeWide();
+        if (nowUs - lastPollUs > 4 * APP_WATCH_POLL_US)
+            g_appLastPingUs = nowUs;
+        lastPollUs = nowUs;
+        if (appUsesPlugin() && nowUs - g_appLastPingUs > APP_WATCH_TIMEOUT_US) {
+            ksceDebugPrintf("[VitaAuto] app stopped responding; releasing USB and Bluetooth\n");
+            usbStop();
+            btDisable();
+        }
+        if (appUsesPlugin())
+            continue;
+        __sync_lock_release(&g_appWatchRunning);
+        if (!appUsesPlugin() || !__sync_bool_compare_and_swap(&g_appWatchRunning, 0, 1))
+            break;
+    }
+    return ksceKernelExitDeleteThread(0);
+}
+
+static void appWatchArm(void)
+{
+    SceUID thread;
+    g_appLastPingUs = ksceKernelGetSystemTimeWide();
+    if (!__sync_bool_compare_and_swap(&g_appWatchRunning, 0, 1))
+        return;
+    thread = ksceKernelCreateThread("vita_auto_watch", appWatchMain, 0x3C, 0x2000, 0, 0x10000, 0);
+    if (thread < 0 || ksceKernelStartThread(thread, 0, NULL) < 0) {
+        if (thread >= 0)
+            ksceKernelDeleteThread(thread);
+        __sync_lock_release(&g_appWatchRunning);
+    }
+}
+
 static int usbGetState(void)
 {
     int state;
     if (!enterOperation(0))
         return g_retiredState;
+    restoreHostModeAfterResume();
     pumpAndroidAutoVersionHandshake();
     state = sessionIsOpen() ? g_usb.state : g_retiredState;
     leaveOperation();
@@ -147,6 +242,11 @@ static int usbGetAccessoryActivateResult(void)
 static int usbGetHostModeResult(void)
 {
     return g_hostModeResult;
+}
+
+static int usbGetChargeResult(void)
+{
+    return g_usbChargeResult;
 }
 
 static int usbGetDriverRegisterResult(void)
@@ -174,9 +274,7 @@ static int usbGetLastFailureCount(void)
     return g_lastFailureCount;
 }
 
-/* One syscall reader owns the tail. Copy only complete ring slots from a fixed
- head snapshot, then release them after all selected copies succeed. Metadata
- is a kernel pointer here; exported timed reads copy it to user space below. */
+// One reader owns the tail: copy complete slots from a head snapshot, release them after all copies succeed.
 static int readBulkInternal(
     void *userBuffer,
     uint32_t capacity,
@@ -310,8 +408,7 @@ static int readBulkTimed(
     return result;
 }
 
-/* Events are wake hints, not packet counts. After a wake or timeout the caller
- checks the ring again; Wake is also allowed to interrupt an empty read. */
+// Events are wake hints, not counts: recheck the ring after a wake or timeout. Wake may interrupt an empty read.
 static void waitForBulkReadEvent(uint32_t timeoutUs)
 {
     SceUInt timeout = timeoutUs;
@@ -326,8 +423,7 @@ static void waitForBulkReadEvent(uint32_t timeoutUs)
     );
 }
 
-/* Hold admission through the event wait: Stop wakes us and waits for us to
- leave before closing pipes. The second read sees retirement and returns -1. */
+// Hold admission through the wait: Stop wakes us and waits for us to leave before closing pipes; the second read sees retirement (-1).
 static int readBulkWait(
     void *userBuffer, uint32_t capacity, uint32_t timeoutUs,
     VitaAutoUsbReadMetadata *userMetadata)
@@ -377,7 +473,7 @@ static int copyRxDiagnostics(VitaAutoUsbRxDiagnostics *userDiagnostics)
     diagnostics.completedTransfers = g_bulkShared->readCompleteCount;
     diagnostics.publishedPackets = g_bulkShared->readPublishedCount;
     diagnostics.consumedPackets = g_bulkShared->readConsumedCount;
-    diagnostics.overflowCount = 0; /* Retained ABI field; capacity is reserved. */
+    diagnostics.overflowCount = 0; // Retained ABI field; capacity is reserved.
     diagnostics.checksumFailures = g_bulkShared->readChecksumFailures;
     diagnostics.sequenceFailures = g_bulkShared->readSequenceFailures;
     diagnostics.maxRingDepth = g_bulkShared->readMaxDepth;
@@ -454,9 +550,7 @@ static int usbWrite(const void *userBuffer, uint32_t length)
     return result;
 }
 
-/* Vita syscall boundary. SDK services must run with the kernel thread-state
- guard, especially Stop's pipe operations and waits. Module entry points and
- USBD callbacks are already kernel calls and use the internal helpers above. */
+// Syscall boundary: SDK services need the kernel thread-state guard; internal entry points and callbacks use the helpers above.
 
 static int usbDrainReads(void)
 {
@@ -495,6 +589,8 @@ int ksceVitaAutoUsbStart(void)
     int result;
     ENTER_SYSCALL(syscallState);
     result = usbStart();
+    if (result >= 0)
+        appWatchArm();
     EXIT_SYSCALL(syscallState);
     return result;
 }
@@ -535,6 +631,16 @@ int ksceVitaAutoUsbGetAccessoryActivateResult(void)
     int result;
     ENTER_SYSCALL(syscallState);
     result = usbGetAccessoryActivateResult();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoUsbGetChargeResult(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = usbGetChargeResult();
     EXIT_SYSCALL(syscallState);
     return result;
 }
@@ -640,3 +746,187 @@ int ksceVitaAutoUsbWrite(const void *userBuffer, uint32_t length)
     EXIT_SYSCALL(syscallState);
     return result;
 }
+
+int ksceVitaAutoBtStart(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btStart();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtStop(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btStop();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtReadWaitTimed(void *userBuffer, uint32_t capacity, uint32_t timeoutUs)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btReadWaitTimed(userBuffer, capacity, timeoutUs);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtWrite(const void *userBuffer, uint32_t length)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btWrite(userBuffer, length);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtGetInfo(VitaAutoBtInfo *userInfo)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btGetInfo(userInfo);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtEnable(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btEnable();
+    if (result >= 0)
+        appWatchArm();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtDisable(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btDisable();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtReadEvents(VitaAutoBtEvent *userEvents, uint32_t maxEvents)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btReadEvents(userEvents, maxEvents);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtConfigureName(const char *wanted, const char *recoverOriginal)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btConfigureName(wanted, recoverOriginal);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtGetOriginalName(char *buffer, uint32_t size)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btGetOriginalName(buffer, size);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtConnect(uint32_t mac0, uint32_t mac1)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btConnect(mac0, mac1);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtDisconnect(uint32_t mac0, uint32_t mac1)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btDisconnect(mac0, mac1);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtConnectState(uint32_t mac0, uint32_t mac1)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btConnectState(mac0, mac1);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoBtSetOptions(uint32_t flags)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = btSetOptions(flags);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoApStart(const VitaAutoApConfig *config)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = apStart(config);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoApStop(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = apStop();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoApKeepAlive(void)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    g_appLastPingUs = ksceKernelGetSystemTimeWide();
+    result = apKeepAlive();
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+
+int ksceVitaAutoApGetInfo(VitaAutoApInfo *userInfo)
+{
+    int syscallState;
+    int result;
+    ENTER_SYSCALL(syscallState);
+    result = apGetInfo(userInfo);
+    EXIT_SYSCALL(syscallState);
+    return result;
+}
+

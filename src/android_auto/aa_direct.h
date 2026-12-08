@@ -23,7 +23,7 @@ constexpr uint8_t DIRECT_MICROPHONE_CHANNEL = 7;
 
 enum class DirectState {
     Stopped,
-    VersionNegotiating = 1, // Wi-Fi only
+    VersionNegotiating = 1, // Wi-Fi only: the transport did not do it for us.
     TlsNegotiating = 3, // Preserve the existing state numbers in logs.
     TlsOk,
     ServiceReady,
@@ -36,6 +36,16 @@ enum class TouchAction : uint8_t {
     Down = 0,
     Up = 1,
     Move = 2,
+    PointerDown = 5,
+    PointerUp = 6,
+};
+
+constexpr size_t MAX_TOUCH_POINTERS = 6;
+
+struct TouchPointer {
+    uint16_t x = 0;
+    uint16_t y = 0;
+    uint32_t id = 0;
 };
 
 struct MediaFrame {
@@ -71,6 +81,8 @@ public:
     // The native USB kernel transport has already completed AA version 1.7.
     // Begin directly at the TLS stage without sending VERSION_REQUEST twice.
     bool startAfterVersion();
+    // For transports that leave version negotiation to us (Wi-Fi): send
+    // VERSION_REQUEST 1.7 and begin TLS once the phone accepts it.
     bool start();
     bool feed(
         const uint8_t* data,
@@ -88,16 +100,27 @@ public:
     void markOutboundSubmitted(uint64_t submittedAtUs);
     MediaAckStats mediaAckStats() const;
 
-    bool sendTouch(TouchAction action, uint16_t x, uint16_t y, uint32_t pointerId = 0);
+    // pointers lists every finger currently down. actionIndex says which one a
+    // PointerDown or PointerUp is about; it is 0 for the other actions.
+    bool sendTouch(
+        TouchAction action,
+        uint8_t actionIndex,
+        const TouchPointer* pointers,
+        size_t count
+    );
     bool sendButton(uint32_t keycode, bool down);
     bool sendRotary(int32_t delta);
     bool sendShutdownRequest();
     bool sendPingRequest();
+    bool sendVideoFocus(bool projected = true);
     bool sendMicrophone(
         const int16_t* samples,
         size_t sampleCount,
         uint64_t timestampUs
     );
+
+    bool setNight(bool night);
+    bool guidanceActive() const { return guidanceActive_; }
 
     bool microphoneOpen() const { return microphoneOpen_; }
     bool microphoneCanSend() const
@@ -205,17 +228,15 @@ private:
     bool mediaSessionActive_[16] = {};
     uint32_t mediaMaxUnacked_ = 1;
     bool microphoneOpen_ = false;
-    // Supplied by the phone's microphone request, independently of our sink limit.
+    bool guidanceActive_ = false;
+    bool nightSensorStarted_ = false;
+    bool night_ = false;
     uint32_t microphoneMaxUnacked_ = 1;
     uint32_t microphoneFramesInFlight_ = 0;
     uint32_t microphoneFramesSent_ = 0;
     uint32_t microphoneAcksReceived_ = 0;
     std::array<DecryptedFragment, 256> decryptedFragments_{};
     MediaHandler mediaHandler_;
-    bool inboundTlsSequenceKnown_ = false;
-    uint64_t inboundTlsLastSequence_ = 0;
-    uint32_t inboundTlsRecordCount_ = 0;
-    uint32_t inboundTlsSequenceAnomalies_ = 0;
     uint64_t pendingTlsRxFirstCompletedAtUs_ = 0;
     uint64_t pendingTlsRxLastCompletedAtUs_ = 0;
     std::vector<uint8_t> tlsReadScratch_;
@@ -223,6 +244,10 @@ private:
     // AA-frame resync after a lost USB chunk breaks TLS record alignment.
     bool resyncing_ = false;
     bool tlsAwaitingSequence_ = false;
+    bool inboundTlsSequenceKnown_ = false;
+    uint64_t inboundTlsLastSequence_ = 0;
+    uint32_t inboundTlsRecordCount_ = 0;
+    uint32_t inboundTlsSequenceAnomalies_ = 0;
     std::vector<uint8_t> resyncBuffer_;
     uint64_t resyncRxFirstCompletedAtUs_ = 0;
     uint64_t resyncRxLastCompletedAtUs_ = 0;

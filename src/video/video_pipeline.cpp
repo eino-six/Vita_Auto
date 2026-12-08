@@ -2,7 +2,6 @@
 #include "app/config.h"
 #include "logger/performance.h"
 #include "video/video_presenter.h"
-#include "android_auto/aa_direct.h"
 #include "logger/vita_log.h"
 #include "video/gxm_scaler.h"
 #include "video/h264_annexb.h"
@@ -48,7 +47,7 @@ static SceUID g_videoReadySema = -1;
 static SceUID g_videoThread = -1;
 static volatile bool g_videoThreadRunning = false;
 static volatile uint32_t g_decodedFrameSequence = 0;
-static uint32_t g_presentedFrameSequence = 0;
+static volatile uint32_t g_presentedFrameSequence = 0;
 static uint32_t g_hasPresentedFrame = 0;
 static int g_failureCode = 0;
 static int g_failureDetail = 0;
@@ -73,77 +72,27 @@ static uint64_t g_lastMediaArrivalUs = 0;
 static uint64_t g_lastMediaTimestampUs = 0;
 static uint64_t g_lastPresentedAtUs = 0;
 static uint64_t g_pendingInputSubmittedAtUs = 0;
+static uint32_t g_presentedFrames = 0;
 
 constexpr int VIDEO_WORKER_PRIORITY = 0x10000100;
 constexpr int VIDEO_WORKER_STACK_SIZE = 0x20000;
 constexpr uint32_t VIDEO_QUEUE_WARNING_DEPTH = 8;
 constexpr uint32_t VIDEO_QUEUE_WARNING_STEP = 8;
-
-struct BasicH264AccessUnitKind {
-    bool hasSps = false;
-    bool hasPps = false;
-    bool hasIdr = false;
-};
+constexpr uint32_t PACE_MAX_BACKLOG = 3;
+constexpr uint32_t PACE_WAIT_US = 34000; 
+constexpr uint32_t PACE_POLL_US = 500;
 
 void queueVideoAccessUnit(PendingVideoAccessUnit pending, uint32_t sequence);
 
-BasicH264AccessUnitKind classifyH264AccessUnit(
-    const uint8_t* data,
-    size_t size)
-{
-    BasicH264AccessUnitKind kind{};
-
-    for (size_t i = 0; i + 4 < size;)
-    {
-        size_t startCodeSize = 0;
-        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1)
-            startCodeSize = 3;
-        else if (
-            i + 5 <= size &&
-            data[i] == 0 &&
-            data[i + 1] == 0 &&
-            data[i + 2] == 0 &&
-            data[i + 3] == 1)
-        {
-            startCodeSize = 4;
-        }
-
-        if (startCodeSize == 0)
-        {
-            ++i;
-            continue;
-        }
-
-        const size_t nalOffset = i + startCodeSize;
-        if (nalOffset >= size)
-            break;
-
-        const uint8_t nalType = data[nalOffset] & 0x1f;
-        if (nalType == 7)
-            kind.hasSps = true;
-        else if (nalType == 8)
-            kind.hasPps = true;
-        else if (nalType == 5)
-            kind.hasIdr = true;
-
-        i = nalOffset + 1;
-    }
-
-    return kind;
-}
-
 void acceptSessionMediaFrame(
-    const android_auto::MediaFrame& frame,
+    const Frame& frame,
     uint32_t& videoSequence,
     uint32_t& videoFrames,
     const char* logPrefix
 )
 {
-    if (frame.channel != android_auto::DIRECT_VIDEO_CHANNEL ||
-        frame.data == nullptr || frame.size == 0)
-    {
+    if (frame.data == nullptr || frame.size == 0)
         return;
-    }
 
     const uint64_t arrivalUs = performance::nowUs();
     if (frame.rxFirstCompletedAtUs != 0 &&
@@ -256,7 +205,8 @@ bool presentLatestDecodedFrameOnMainThread()
         const auto& frame = g_videoDecoder.latestFrame();
         if (video::presentFrameWithGpu(frame) || video::presenter::presentCpuFallback(frame)) {
             presented = true;
-            g_presentedFrameSequence = lockedSequence;
+            __atomic_store_n(&g_presentedFrameSequence, lockedSequence, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&g_presentedFrames, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&g_hasPresentedFrame, 1u, __ATOMIC_RELEASE);
             performance::add(performance::Count::PresentedFrames, 1);
 
@@ -330,9 +280,6 @@ void queueVideoAccessUnit(PendingVideoAccessUnit pending, uint32_t sequence)
     if (!ensureVideoWorker())
         return;
 
-    const BasicH264AccessUnitKind kind =
-        classifyH264AccessUnit(pending.data.data(), pending.data.size());
-
     sceKernelLockMutex(g_videoMutex, 1, nullptr);
 
     // H.264 access units must reach the decoder in order
@@ -362,24 +309,23 @@ void queueVideoAccessUnit(PendingVideoAccessUnit pending, uint32_t sequence)
     if (newPeak)
         g_peakPendingVideoAccessUnits = queueDepth;
 
-    sceKernelUnlockMutex(g_videoMutex, 1);
-    sceKernelSignalSema(g_videoReadySema, 1);
-
     const bool queueWarning = newPeak &&
         queueDepth >= VIDEO_QUEUE_WARNING_DEPTH &&
         (g_lastLoggedQueuePeak == 0 ||
          queueDepth >= g_lastLoggedQueuePeak + VIDEO_QUEUE_WARNING_STEP);
+
+    sceKernelUnlockMutex(g_videoMutex, 1);
+    sceKernelSignalSema(g_videoReadySema, 1);
+
     if (queueWarning)
     {
         g_lastLoggedQueuePeak = queueDepth;
         vitaLog(
-            "video queue backlog seq=%u bytes=%u depth=%u peak=%u params=%u idr=%u",
+            "video queue backlog seq=%u bytes=%u depth=%u peak=%u",
             sequence,
             accessUnitBytes,
             queueDepth,
-            g_peakPendingVideoAccessUnits,
-            (kind.hasSps || kind.hasPps) ? 1 : 0,
-            kind.hasIdr ? 1 : 0
+            g_peakPendingVideoAccessUnits
         );
     }
 
@@ -427,6 +373,19 @@ void decodeVideoAccessUnit(
         g_h264Parser.inspectAccessUnit(accessUnit.data(), accessUnit.size());
     if (info.parsedSps)
         vitaLogInfo("H264 SPS profile=%u poc=%u", info.profile, info.pictureOrderType);
+    if (info.hasSps)
+    {
+        const video::SpsRewriteInfo sps = video::rewriteSpsForLowLatency(accessUnit);
+        vitaLogInfo(
+            "H264 SPS low-latency rewrite: vui=%u restriction=%u refs=%u rewritten=%u failed=%u skipped=%u",
+            sps.hadVui ? 1 : 0,
+            sps.hadRestriction ? 1 : 0,
+            sps.maxNumRefFrames,
+            sps.rewritten,
+            sps.failed,
+            sps.skipped
+        );
+    }
 
     const uint64_t decoderLockStartUs = performance::nowUs();
     if (g_decodedFrameMutex >= 0)
@@ -438,9 +397,10 @@ void decodeVideoAccessUnit(
         if (g_videoDecoder.init(info.width, info.height))
         {
             vitaLogInfo(
-                "H264 decoder init ok size=%ux%u",
+                "H264 decoder init ok size=%ux%u refs=%u",
                 info.width,
-                info.height
+                info.height,
+                g_videoDecoder.refFrames()
             );
         }
         else
@@ -496,7 +456,6 @@ void decodeVideoAccessUnit(
             );
             submitData = combinedAccessUnit.data();
             submitSize = combinedAccessUnit.size();
-            g_decoderSawIdr = true;
         }
 
         if (!g_videoDecoder.submitAccessUnit(submitData, submitSize))
@@ -517,6 +476,8 @@ void decodeVideoAccessUnit(
         else
         {
             g_decoderFailureLogs = 0;
+            if (info.hasIdr)
+                g_decoderSawIdr = true;
             producedFrame = g_videoDecoder.lastOutputCount() > 0;
             if (!g_loggedFirstDecodedFrame && producedFrame)
             {
@@ -550,6 +511,18 @@ void decodeVideoAccessUnit(
     // Presentation, including CPU fallback, belongs to the main thread.
 }
 
+void waitForPresent()
+{
+    for (uint32_t waitedUs = 0; waitedUs < PACE_WAIT_US; waitedUs += PACE_POLL_US) {
+        if (__atomic_load_n(&g_decodedFrameSequence, __ATOMIC_ACQUIRE) ==
+                __atomic_load_n(&g_presentedFrameSequence, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_pendingVideoAccessUnitCount, __ATOMIC_ACQUIRE) > PACE_MAX_BACKLOG ||
+            !__atomic_load_n(&g_videoThreadRunning, __ATOMIC_ACQUIRE))
+            return;
+        sceKernelDelayThread(PACE_POLL_US);
+    }
+}
+
 int videoThreadEntry(SceSize, void*)
 {
     vitaLogInfo("video thread entry");
@@ -559,6 +532,7 @@ int videoThreadEntry(SceSize, void*)
 
         while (__atomic_load_n(&g_videoThreadRunning, __ATOMIC_ACQUIRE))
         {
+            waitForPresent();
             std::vector<uint8_t> accessUnit;
             VideoPipelineTiming pipelineTiming{};
             if (!takeNextVideoAccessUnit(accessUnit, pipelineTiming))
@@ -711,6 +685,7 @@ void stopVideoWorker()
     g_lastMediaArrivalUs = 0;
     g_lastMediaTimestampUs = 0;
     g_lastPresentedAtUs = 0;
+    __atomic_store_n(&g_presentedFrames, 0u, __ATOMIC_RELAXED);
     g_decoderSawIdr = false;
     vitaLogInfo("H264 decoder totals submitted=%u output=%u",
         g_videoDecoder.submittedAccessUnits(), g_videoDecoder.outputPictures());
@@ -719,7 +694,7 @@ void stopVideoWorker()
 
 } // namespace
 
-void acceptFrame(const android_auto::MediaFrame& frame,
+void acceptFrame(const Frame& frame,
                  uint32_t& sequence, uint32_t& frames, const char* logPrefix)
 {
     acceptSessionMediaFrame(frame, sequence, frames, logPrefix);
@@ -743,6 +718,14 @@ bool hasPresentedFrame()
 }
 
 uint32_t peakQueueDepth() { return g_peakPendingVideoAccessUnits; }
+Counts counts()
+{
+    Counts result;
+    result.queued = __atomic_load_n(&g_pendingVideoAccessUnitCount, __ATOMIC_ACQUIRE);
+    result.decoded = __atomic_load_n(&g_decodedFrameSequence, __ATOMIC_ACQUIRE);
+    result.shown = __atomic_load_n(&g_presentedFrames, __ATOMIC_RELAXED);
+    return result;
+}
 bool present() { return presentLatestDecodedFrameOnMainThread(); }
 void stop() { stopVideoWorker(); }
 
